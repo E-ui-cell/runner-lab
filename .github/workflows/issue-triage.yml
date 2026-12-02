@@ -35,7 +35,7 @@ jobs:
               body
             ].join("\n");
 
-            const res = await fetch("https://models.github.ai/inference", {
+            const res = await fetch("https://models.github.ai/inference/chat/completions", {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
