@@ -7,79 +7,82 @@ on:
 permissions:
   contents: read
   issues: write
-  models: read
 
 jobs:
   triage:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Summarize and label the issue
-        uses: actions/github-script@v7
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              echo "ollama up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ollama did not start"; cat /tmp/ollama.log; exit 1
+
+      - name: Cache model
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-qwen2.5-0.5b
+
+      - name: Pull model
+        run: ollama pull qwen2.5:0.5b
+
+      - name: Summarize and label
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          script: |
-            const issue = context.payload.issue;
-            const body = (issue.body || "").slice(0, 4000);
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
 
-            const prompt = [
-              "You are a GitHub issue triage bot.",
-              "Write a 2-sentence summary of the issue below.",
-              "Then pick up to 3 labels, only from: bug, enhancement, question, documentation, good first issue.",
-              "End with one final line in exactly this format: LABELS: bug, question",
-              "If none fit, write: LABELS: none",
-              "",
-              "Title: " + issue.title,
-              "",
-              "Body:",
-              body
-            ].join("\n");
+          {
+            echo "You are a GitHub issue triage bot for a small software project."
+            echo "Reply in exactly this format, with nothing else:"
+            echo
+            echo "SUMMARY: <two short sentences describing the issue>"
+            echo "LABELS: <up to 3 labels, comma separated, chosen only from: bug, enhancement, question, documentation, good first issue>"
+            echo
+            echo "Title: $ISSUE_TITLE"
+            echo
+            echo "Body:"
+            echo "$ISSUE_BODY"
+          } > /tmp/prompt.txt
 
-            const res = await fetch("https://models.github.ai/inference/chat/completions", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${process.env.GH_TOKEN}`
-              },
-              body: JSON.stringify({
-                model: "openai/gpt-4o-mini",
-                temperature: 0.2,
-                messages: [{ role: "user", content: prompt }]
-              })
-            });
+          start=$(date +%s)
+          ollama run qwen2.5:0.5b < /tmp/prompt.txt > /tmp/out.txt
+          echo "inference took $(( $(date +%s) - start ))s"
+          cat /tmp/out.txt
 
-            if (!res.ok) {
-              throw new Error(`GitHub Models ${res.status}: ${await res.text()}`);
-            }
+          summary=$(sed -n 's/^SUMMARY:[[:space:]]*//p' /tmp/out.txt | head -n 1)
+          labels=$(sed -n 's/^LABELS:[[:space:]]*//p' /tmp/out.txt | head -n 1)
+          [ -n "$summary" ] || summary=$(cat /tmp/out.txt)
 
-            const data = await res.json();
-            const text = data.choices[0].message.content.trim();
+          {
+            echo "🤖 **Auto-triage** (qwen2.5:0.5b, running on the runner)"
+            echo
+            echo "$summary"
+            [ -n "$labels" ] && { echo; echo "_Suggested labels: $labels_"; }
+          } > /tmp/comment.md
 
-            const match = text.match(/^LABELS:\s*(.+)$/im);
-            const labels = (match ? match[1] : "")
-              .split(",")
-              .map((s) => s.trim().toLowerCase())
-              .filter((s) => s && s !== "none")
-              .slice(0, 3);
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file /tmp/comment.md
 
-            const summary = text.replace(/^LABELS:.*$/im, "").trim();
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issue.number,
-              body: `🤖 **Auto-triage**\n\n${summary}\n\n_Suggested labels: ${labels.length ? labels.join(", ") : "none"}_`
-            });
-
-            if (labels.length) {
-              try {
-                await github.rest.issues.addLabels({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issue.number,
-                  labels
-                });
-              } catch (err) {
-                core.warning(`Could not add labels: ${err.message}`);
-              }
-            }
+          args=()
+          IFS=',' read -ra parts <<< "${labels:-}"
+          for p in "${parts[@]}"; do
+            l=$(echo "$p" | tr '[:upper:]' '[:lower:]' | tr -d '*_`' | xargs)
+            case "$l" in
+              bug|enhancement|question|documentation|"good first issue") args+=(--add-label "$l") ;;
+            esac
+          done
+          if [ ${#args[@]} -gt 0 ]; then
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" "${args[@]}"
+          fi
