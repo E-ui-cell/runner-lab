@@ -1,0 +1,85 @@
+name: issue-triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+  models: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize and label the issue
+        uses: actions/github-script@v7
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const body = (issue.body || "").slice(0, 4000);
+
+            const prompt = [
+              "You are a GitHub issue triage bot.",
+              "Write a 2-sentence summary of the issue below.",
+              "Then pick up to 3 labels, only from: bug, enhancement, question, documentation, good first issue.",
+              "End with one final line in exactly this format: LABELS: bug, question",
+              "If none fit, write: LABELS: none",
+              "",
+              "Title: " + issue.title,
+              "",
+              "Body:",
+              body
+            ].join("\n");
+
+            const res = await fetch("https://models.github.ai/inference", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${process.env.GH_TOKEN}`
+              },
+              body: JSON.stringify({
+                model: "openai/gpt-4o-mini",
+                temperature: 0.2,
+                messages: [{ role: "user", content: prompt }]
+              })
+            });
+
+            if (!res.ok) {
+              throw new Error(`GitHub Models ${res.status}: ${await res.text()}`);
+            }
+
+            const data = await res.json();
+            const text = data.choices[0].message.content.trim();
+
+            const match = text.match(/^LABELS:\s*(.+)$/im);
+            const labels = (match ? match[1] : "")
+              .split(",")
+              .map((s) => s.trim().toLowerCase())
+              .filter((s) => s && s !== "none")
+              .slice(0, 3);
+
+            const summary = text.replace(/^LABELS:.*$/im, "").trim();
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: `🤖 **Auto-triage**\n\n${summary}\n\n_Suggested labels: ${labels.length ? labels.join(", ") : "none"}_`
+            });
+
+            if (labels.length) {
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels
+                });
+              } catch (err) {
+                core.warning(`Could not add labels: ${err.message}`);
+              }
+            }
