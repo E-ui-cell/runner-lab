@@ -30,10 +30,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ollama/models
-          key: ollama-qwen2.5-0.5b
+          key: ollama-qwen2.5-1.5b
 
       - name: Pull model
-        run: ollama pull qwen2.5:0.5b
+        run: ollama pull qwen2.5:1.5b
 
       - name: Summarize and label
         env:
@@ -44,33 +44,39 @@ jobs:
         run: |
           set -euo pipefail
 
-          {
-            echo "You are a GitHub issue triage bot for a small software project."
-            echo "Reply in exactly this format, with nothing else:"
-            echo
-            echo "SUMMARY: <two short sentences describing the issue>"
-            echo "LABELS: <up to 3 labels, comma separated, chosen only from: bug, enhancement, question, documentation, good first issue>"
-            echo
-            echo "Title: $ISSUE_TITLE"
-            echo
-            echo "Body:"
-            echo "$ISSUE_BODY"
-          } > /tmp/prompt.txt
+          jq -n \
+            --arg title "$ISSUE_TITLE" \
+            --arg body "$ISSUE_BODY" \
+            '{
+              model: "qwen2.5:1.5b",
+              stream: false,
+              options: { temperature: 0.2, num_predict: 200 },
+              messages: [
+                {
+                  role: "system",
+                  content: "You triage GitHub issues. Never repeat the issue text. Reply with exactly two lines:\nSUMMARY: <two short sentences>\nLABELS: <1 to 3 labels, comma separated, only from: bug, enhancement, question, documentation, good first issue>"
+                },
+                {
+                  role: "user",
+                  content: ("Title: " + $title + "\n\nBody:\n" + $body)
+                }
+              ]
+            }' > /tmp/req.json
 
           start=$(date +%s)
-          ollama run qwen2.5:0.5b < /tmp/prompt.txt > /tmp/out.txt
+          curl -s http://127.0.0.1:11434/api/chat -d @/tmp/req.json | jq -r '.message.content' > /tmp/out.txt
           echo "inference took $(( $(date +%s) - start ))s"
           cat /tmp/out.txt
 
           summary=$(sed -n 's/^SUMMARY:[[:space:]]*//p' /tmp/out.txt | head -n 1)
           labels=$(sed -n 's/^LABELS:[[:space:]]*//p' /tmp/out.txt | head -n 1)
-          [ -n "$summary" ] || summary=$(cat /tmp/out.txt)
+          if [ -z "$summary" ]; then summary=$(cat /tmp/out.txt); fi
 
           {
-            echo "🤖 **Auto-triage** (qwen2.5:0.5b, running on the runner)"
+            echo "🤖 **Auto-triage** — qwen2.5:1.5b, running on the runner"
             echo
             echo "$summary"
-            [ -n "$labels" ] && { echo; echo "_Suggested labels: $labels_"; }
+            if [ -n "$labels" ]; then echo; echo "_Suggested labels: ${labels}_"; fi
           } > /tmp/comment.md
 
           gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file /tmp/comment.md
